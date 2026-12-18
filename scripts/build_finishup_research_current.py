@@ -24,25 +24,72 @@ def read_hill(path,**kw):
     except ValueError as exc:
         if not str(exc).startswith('CSVを読めません: '):
             raise
-    # TARGET may cut a long half-width horse name after a lone CP932 lead
-    # byte. Repair only that known field in memory; never rewrite h.csv.
+
+    # TARGET may truncate a half-width horse name after a lone CP932 lead
+    # byte. Repair only that final byte in the horse-name column, in memory.
+    # Any malformed byte elsewhere (or anywhere else in the name) remains fatal.
     original=Path(path).read_bytes()
-    rows=original.splitlines(keepends=True)
     repaired=[]
     count=0
-    for row in rows:
-        if row.startswith(b'2024106565,'):
-            fields=row.split(b',',6)
-            if len(fields)==7 and fields[5].endswith(b'\x82'):
-                fields[5]=fields[5][:-1]
-                row=b','.join(fields)
-                count+=1
-        repaired.append(row)
-    if count==0 or original.decode('cp932',errors='replace').count('\ufffd')!=count:
-        raise ValueError(f'CSVを読めません: {path}（既知の馬名末尾以外に破損があります）')
+    cp932_lead=range(0x81,0xA0)
+    cp932_lead2=range(0xE0,0xFD)
+
+    for line_no,row in enumerate(original.splitlines(keepends=True),start=1):
+        body=row
+        ending=b''
+        if body.endswith(b'\r\n'):
+            body,ending=body[:-2],b'\r\n'
+        elif body.endswith((b'\r',b'\n')):
+            body,ending=body[:-1],body[-1:]
+
+        try:
+            body.decode('cp932')
+            repaired.append(row)
+            continue
+        except UnicodeDecodeError:
+            pass
+
+        fields=body.split(b',',6)
+        if len(fields)!=7:
+            raise ValueError(
+                f'CSVを読めません: {path}（{line_no}行目の列構造が不正です）'
+            )
+
+        # The horse name is the sixth field (zero-based index 5).
+        name=fields[5]
+        is_trailing_lead=(
+            len(name)>=1
+            and (name[-1] in cp932_lead or name[-1] in cp932_lead2)
+        )
+        if not is_trailing_lead:
+            raise ValueError(
+                f'CSVを読めません: {path}（{line_no}行目に馬名末尾以外の破損があります）'
+            )
+
+        try:
+            for index,field in enumerate(fields):
+                (field[:-1] if index==5 else field).decode('cp932')
+        except UnicodeDecodeError:
+            raise ValueError(
+                f'CSVを読めません: {path}（{line_no}行目に馬名末尾以外の破損があります）'
+            ) from None
+
+        fields[5]=name[:-1]
+        repaired.append(b','.join(fields)+ending)
+        count+=1
+
     fixed=b''.join(repaired)
-    fixed.decode('cp932')
-    print(f'h.csv: 馬名末尾の不完全な文字 {count} 件を読み込み時に補正')
+    try:
+        fixed.decode('cp932')
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f'CSVを読めません: {path}（補正後もCP932として不正なバイトがあります）'
+        ) from exc
+
+    if count==0:
+        raise ValueError(f'CSVを読めません: {path}（補正対象の破損を特定できません）')
+
+    print(f'h.csv: 馬名末尾の不完全なCP932文字 {count} 件を読み込み時に補正')
     return pd.read_csv(io.BytesIO(fixed),encoding='cp932',low_memory=False,**kw)
 
 def main():
@@ -84,4 +131,3 @@ def main():
     print('未算出内訳',out.loc[out.status.ne('算出'),'status'].value_counts().to_dict())
 
 if __name__=='__main__':main()
-
