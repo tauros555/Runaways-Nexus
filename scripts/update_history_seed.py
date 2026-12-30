@@ -11,6 +11,7 @@ HISTORY_COLUMNS = [
     "馬番","枠番","馬名","性別","騎手","騎手コード","斤量","確定着順","人気","単勝オッズ",
     "走破タイム(秒)","通過順位1角","通過順位2角","通過順位3角","通過順位4角","脚質",
     "上がり3Fタイム","PCI","RPCI","馬場状態","血統登録番号","父馬名",
+    "クラスコード","異常コード","Ave-3F","-3F差","年齢",
 ]
 
 HORSE_HEADERS = [
@@ -36,7 +37,14 @@ RACE_HEADERS = [
 
 
 def _read_headerless(path: Path, headers: list[str]) -> pd.DataFrame:
-    df = pd.read_csv(path, encoding="cp932", header=None, dtype=str, low_memory=False)
+    try:
+        df=pd.read_csv(path,encoding="utf-8-sig",header=None,dtype=str,low_memory=False)
+    except UnicodeDecodeError:
+        df=pd.read_csv(path,encoding="cp932",header=None,dtype=str,low_memory=False)
+    if headers is RACE_HEADERS and df.shape[1]==82:
+        df=df.iloc[:,:76].copy()
+    if len(df) and df.iloc[0,0]==headers[0]:
+        df=df.iloc[1:].reset_index(drop=True)
     if df.shape[1] != len(headers):
         raise ValueError(f"{path.name}: 列数が想定と違います。実際={df.shape[1]} 想定={len(headers)}")
     df.columns = headers
@@ -97,6 +105,7 @@ def build_rows(horse_path: Path, race_path: Path) -> pd.DataFrame:
         "馬場状態": _clean(merged["馬場状態_race"]).where(_clean(merged["馬場状態_race"]).ne(""), _clean(merged["馬場状態"])),
         "血統登録番号": _clean(merged["血統登録番号"]),
         "父馬名": _clean(merged["父馬名"]),
+        **{k:_num(merged[k]) for k in ("クラスコード","異常コード","Ave-3F","-3F差","年齢")},
     })
 
     out = out[out["race_key"].str.fullmatch(r"\d{16}", na=False)].copy()
@@ -147,7 +156,8 @@ def main() -> None:
     for c in HISTORY_COLUMNS:
         if c not in master.columns:
             master[c] = pd.NA
-    master = master[HISTORY_COLUMNS]
+    # Preserve any additional historical fields from the extended export.
+    master = master.copy()
 
     old_count = len(master)
     incoming_count = len(new_rows)
@@ -157,6 +167,13 @@ def main() -> None:
 
     backup = backup_master(args.master, args.backup_dir)
 
+    key=["race_key","馬番"]
+    master["race_key"]=master["race_key"].astype(str).str.strip()
+    master["馬番"]=pd.to_numeric(master["馬番"],errors="raise").astype("Int64")
+    more=[c for c in master.columns if c not in new_rows]
+    if more:
+        new_rows=new_rows.merge(master[key+more].drop_duplicates(key,keep="last"),on=key,how="left",validate="many_to_one")
+    if new_rows.empty:raise ValueError("過去走の有効データがありません")
     out = pd.concat([master, new_rows], ignore_index=True)
     out["race_key"] = out["race_key"].astype(str).str.strip()
     out["馬番"] = pd.to_numeric(out["馬番"], errors="coerce").astype("Int64")

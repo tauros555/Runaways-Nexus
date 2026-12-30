@@ -4,6 +4,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from modules.nexus_d import predict_card
+from modules.nexus_link import cached
+from threadpoolctl import threadpool_limits
 from rd_modules.feature_engine import build_features
 from rd_modules.simulator_engine import predict, assign_grade
 from rd_modules.scenario_engine import predict_scenario, scenario_adjustment
@@ -104,7 +107,9 @@ def run_race_development(current, history, course, thresholds, n_sims=10000, rou
     date=int(pd.to_numeric(x["年月日"],errors="coerce").iloc[0]); year=int(str(date)[:4])
     cr=course_row(course,place,surface,distance)
     feat=build_features(x,history,cr)
-    pred,raceinfo=predict(feat)
+    # The small field benefits from single-threaded tree inference.
+    with threadpool_limits(limits=1, user_api="openmp"):
+        pred,raceinfo=predict(feat)
     pred=assign_grade(pred,thresholds,year,surface)
 
     auto_scen,pred=predict_scenario(pred,raceinfo)
@@ -122,13 +127,27 @@ def run_race_development(current, history, course, thresholds, n_sims=10000, rou
     pred=assign_route_positions(pred,cr,route_bias)
 
     mc_mode=active if manual_scenario else "AUTO"
-    mc,meta=simulate_race(pred,scen,n_sims=n_sims,mode=mc_mode,seed=5601)
+    reason="手動展開" if manual else ""
+    if not manual:
+        try:
+            result,meta=cached(x,history) or predict_card(x,history)
+        except (ValueError,KeyError,TypeError,OSError) as exc:
+            reason=str(exc) or type(exc).__name__
+    if reason:
+        mc,meta=simulate_race(pred,scen,n_sims=n_sims,mode=mc_mode,seed=5601)
+        meta={**meta,"engine":"MC","fallback":reason}
+        result=mc[["馬番","MC勝率","MC連対率","MC複勝率","MC逃げ率","MC平均4角順位"]]
+    else:
+        # Compatibility aliases for Nexus score and partner modules.
+        result=result.assign(MC勝率=result.D勝率,MC複勝率=result.D複勝率)
 
     cols=[c for c in ["馬番","馬名","FullWinProb","ScenarioFullWinProb","展開評価","今回想定脚質",
         "PredFirstRank","Pred3Rank","Pred4ScenarioRank","初角ゾーン","最終角ゾーン","初角進路","最終角進路",
         "進路バイアス評価","LeadProb_Jockey","LeadPressure","FirstPred_Jockey","FourPred_Jockey",
         "HorseFinishPast5","PositionValue","距離変化区分","距離変化_補正ソース","距離変化_Lead補正","距離変化_初角補正","距離変化_勝率補正"]
         if c in pred.columns]
-    out=pred[cols].copy().merge(mc[["馬番","MC勝率","MC連対率","MC複勝率","MC逃げ率","MC平均4角順位"]],on="馬番",how="left")
+    out=pred[cols].copy().merge(result,on="馬番",how="left",validate="one_to_one")
+    if out["MC勝率"].isna().any():
+        raise ValueError("シミュレーションの馬番照合に失敗")
     out["race_development_prob"]=pd.to_numeric(out["MC勝率"],errors="coerce").fillna(pd.to_numeric(out.get("ScenarioFullWinProb"),errors="coerce")).fillna(0)
     return out,raceinfo,{**scen,**meta}

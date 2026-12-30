@@ -1,4 +1,5 @@
 from __future__ import annotations
+from modules.crown_rules import TRAINERS, normalize_trainer, classify
 import math
 import pandas as pd
 
@@ -82,6 +83,7 @@ def cls(l1,l2): return a2(l1,l2) or b2(l1,l2) or a3(l1,l2) or b3(l1,l2)
 
 def formal_trainer_rule(r):
  t=norm(r.get('調教師',''))
+ if normalize_trainer(t) in TRAINERS: return bool(classify(r)["厩舎"])
  if t in REMOVED: return False
  if t in NEW_SURFACE_TRAINERS and '厩舎追加条件' in r.index and pd.notna(r.get('厩舎追加条件')):
   return pos(r.get('厩舎追加条件'))
@@ -110,7 +112,10 @@ def apply_trainer_rules(df):
  for _,r in out.iterrows():
   ok=formal_trainer_rule(r); t=norm(r.get('調教師','')); meta=TYPE_MASTER.get(t)
   flags.append(ok)
-  if ok and meta:
+  if ok and normalize_trainer(t) in TRAINERS:
+   label=classify(r)["厩舎"]
+   labels.append('単🔥' if '🔥' in label else '軸'); conf.append(''); reasons.append(label); stats.append('')
+  elif ok and meta:
    labels.append(meta[0]); conf.append(meta[1]); reasons.append(meta[2]); stats.append(meta[3])
   elif ok:
    labels.append('○'); conf.append(''); reasons.append('正式調教師判定該当'); stats.append('')

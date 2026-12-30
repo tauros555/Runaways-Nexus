@@ -27,18 +27,59 @@ def main() -> None:
     df = pd.read_csv(args.raw, encoding="utf-8-sig", header=None, dtype=object, low_memory=False)
     if df.shape[1] < len(HEADERS):
         raise ValueError(f"メイン判定の出力列が不足しています: {df.shape[1]} < {len(HEADERS)}")
+    expected=['王冠', '件数', '厩舎', '独立', 'コース', 'なごり', 'シミュ', '研究', '警戒', '斤量', '頭数', '年齢', '取込単勝', '前走間隔日', '前走日', '前走A3', 'クラスコード', '取込D勝率', '取込D複勝率', '取込D勝順', '取込D複順', '取込D位置', '取込D上がり', '取込D余力', '取込D差pt', '取込D先行圧', '取込D履歴日', '取込D状態', '取込Mコース', '取込照合', '当週加速A3']
+    if df.shape[1] == 123:
+        if list(df.iloc[0,92:]) != expected:
+            raise ValueError("連携列の順序または見出しが不正")
+        ext=df.iloc[1:,92:].copy()
+        ext.columns=expected
+        checks=ext[expected[:9]].copy()
+        ext=ext[expected[9:]]
+    elif df.shape[1]==89:
+        ext=None
+    else:
+        raise ValueError("判定表のバージョンを確認してください")
     df = df.iloc[:, :len(HEADERS)].copy()
     # Excel側の1行目は判定表の見出しなので捨て、Nexus正本ヘッダーへ置換。
     df = df.iloc[1:].copy()
     df.columns = HEADERS
+    if ext is not None:
+        df=pd.concat([df,ext],axis=1)
 
     date = pd.to_numeric(df["年月日"], errors="coerce")
     race = pd.to_numeric(df["R"], errors="coerce")
     horse = pd.to_numeric(df["馬番"], errors="coerce")
     valid = date.between(20000101, 20991231, inclusive="both") & race.between(1, 12, inclusive="both") & horse.between(1, 28, inclusive="both")
     df = df[valid].copy()
+    if df.empty or df.duplicated(["年月日","場所","R","馬番"]).any():
+        raise ValueError("判定が空または出走馬の重複があります")
+    if ext is not None and (df["取込D状態"].isna() | df["取込D状態"].str.startswith("#")).any():
+        raise ValueError("Nexus連携の照合または計算に失敗。出馬表とD取込の順序を確認してください")
+    for k in ["年月日","R","馬番"]:
+        df[k]=pd.to_numeric(df[k],errors="raise").astype(int)
     df = df.sort_values(["年月日", "場所", "R", "馬番"], kind="stable")
 
+    if ext is not None:
+        import sys
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+        from modules.crown_rules import classify
+        # Match on intermediate values, before live odds or manual changes.
+        compare=df.loc[:,~df.columns.duplicated()].copy()
+        mismatches=[]
+        for index,row in compare.iterrows():
+            result=classify(row)
+            excel=checks.loc[index]
+            fields=[k for k in ["厩舎","独立","コース","なごり","シミュ","研究","警戒"]
+                    if str(excel.fillna("").get(k,"")).replace(" ＋ "," ")!=result[k].replace(" ＋ "," ")]
+            if str(excel["件数"]) not in (str(result["crown_count"]),str(float(result["crown_count"]))):
+                fields.append("件数")
+            if fields:
+                mismatches.append([row[k] for k in ["年月日","場所","R","馬番","馬名"]]+["・".join(fields)])
+        print("Excel / Nexus crown check",len(df),"rows, differences",len(mismatches))
+        if mismatches:
+            report=args.raw.with_name("nexus_crown_differences_"+pd.Timestamp.now().strftime("%Y%m%d_%H%M%S")+".csv")
+            pd.DataFrame(mismatches,columns=["年月日","場所","R","馬番","馬名","差異"]).to_csv(report,index=False,encoding="utf-8-sig")
+            print("警告 判定差分を確認してください",report)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(args.out, index=False, encoding="utf-8-sig")
     print(f"training_current updated: {len(df):,} rows / latest={int(pd.to_numeric(df['年月日'], errors='coerce').max())}")

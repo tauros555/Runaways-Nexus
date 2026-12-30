@@ -13,14 +13,18 @@ def enrich(h):
 def mean(s,d):
     v=pd.to_numeric(s,errors="coerce").dropna(); return float(v.mean()) if len(v) else d
 def build_features(e,h,course):
-    h=enrich(h); out=e.copy()
+    out=e.copy()
     if "血統登録番号" not in out.columns: out["血統登録番号"]=""
     out["血統登録番号"]=out["血統登録番号"].astype(str).str.replace(r"\.0$","",regex=True)
     td=pd.to_numeric(out.get("年月日",pd.Series([99999999]*len(out))),errors="coerce").fillna(99999999).max()
-    h=h[pd.to_numeric(h["date"],errors="coerce")<td]
+    prev=pd.to_numeric(h["date"],errors="coerce")<td
     # 履歴全体の文字列変換と検索を出走馬ごとに繰り返さない。
     horse_ids=set(out["血統登録番号"].astype(str))-{"", "nan"}
     jockeys={str(v) for v in out.get("騎手",pd.Series(dtype=object))}-{"", "nan"}
+    # Enrichment is row-local. Exclude unrelated runners before computing position rates.
+    ids=pd.to_numeric(pd.Series(list(horse_ids),dtype=object),errors="coerce").dropna()
+    relevant=pd.to_numeric(h["血統登録番号"],errors="coerce").isin(ids)|h["騎手"].isin(jockeys)
+    h=enrich(h.loc[prev & relevant])
     h=h.assign(_horse_key=h["血統登録番号"].astype(str),_jockey_key=h["騎手"].astype(str))
     horse_history={key:g.sort_values("date").tail(5)
                    for key,g in h[h["_horse_key"].isin(horse_ids)].groupby("_horse_key",sort=False)}

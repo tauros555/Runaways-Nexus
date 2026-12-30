@@ -155,7 +155,7 @@ try {
     Write-Host "  Python: $script:PythonExe $($script:PythonPrefix -join ' ')" -ForegroundColor Green
     Log "Python=$script:PythonExe $($script:PythonPrefix -join ' ')"
 
-    Run-Python -PyArgs @("-c", "import pandas, openpyxl; print('  pandas/openpyxl: OK')")
+    Run-Python -PyArgs @("-c", "import pandas, openpyxl, scipy, threadpoolctl; print('  pandas/openpyxl: OK')")
 
     if (-not $SkipTraining) {
         $template = RepoPath $Cfg.training_template
@@ -209,15 +209,30 @@ try {
         Run -Exe "git" -CmdArgs @("pull","--rebase","--autostash",$Cfg.git_remote,$Cfg.git_branch)
     }
 
+    if (-not $SkipHistory) {
+        Write-Host ""
+        Write-Host "[1/6] RaceDevelopment history_seed を差分更新" -ForegroundColor Yellow
+
+        Run-Python -PyArgs @(
+            "scripts/update_history_seed.py",
+            "--horse", $horse.FullName,
+            "--race", $race.FullName,
+            "--master", (RepoPath $Cfg.history_master),
+            "--backup-dir", (RepoPath $Cfg.backup_dir)
+        )
+    }
+
     if (-not $SkipTraining) {
         Write-Host ""
-        Write-Host "[1/6] 調教判定表へ DE/h/w を自動貼付して再計算" -ForegroundColor Yellow
+        Write-Host "[2/6] 調教判定表へ DE/h/w を自動貼付して再計算" -ForegroundColor Yellow
 
         $template = RepoPath $Cfg.training_template
         $working = RepoPath $Cfg.training_workbook_latest
         $rawExport = RepoPath $Cfg.training_raw_export
 
         New-Item -ItemType Directory -Force -Path ([System.IO.Path]::GetDirectoryName($working)) | Out-Null
+        $link = RepoPath "data/work/nexus_link.csv"
+        Run-Python -PyArgs @("scripts/build_nexus_link.py", "--de", $de.FullName, "--out", $link)
         Copy-Item $template $working -Force
 
         $excel = $null
@@ -231,6 +246,7 @@ try {
 
             $book = $excel.Workbooks.Open($working, 0, $false)
 
+            $excel.Calculation = -4135
             $deRowsResult = @(Paste-CsvToSheet $excel $book $de.FullName "出馬表" 44)
             if ($deRowsResult.Count -lt 1) {
                 Fail "出馬表CSVの行数を取得できませんでした。"
@@ -239,6 +255,9 @@ try {
 
             $null = @(Paste-CsvToSheet $excel $book $wood.FullName "ウッド調教表" 25)
             $null = @(Paste-CsvToSheet $excel $book $hill.FullName "坂路調教表" 19)
+
+            $linkRows = @(Paste-CsvToSheet $excel $book $link "Nexus連携" 21)
+            if ($deRows -gt 650 -or [int]$linkRows[-1] -ne $deRows) { Fail "出馬表とNexus連携の行数を確認してください" }
 
             $wsWood = $book.Worksheets.Item("ウッド調教表")
             if ($wsWood.Range("Z2").HasFormula) {
@@ -252,16 +271,17 @@ try {
                 if ($lastH -gt 2) { $null = $wsHill.Range("T2:T$lastH").FillDown() }
             }
 
-            $excel.CalculateFullRebuild()
+            $excel.Calculation = -4105
+            $excel.Calculate()
             try { $excel.CalculateUntilAsyncQueriesDone() } catch {}
             $book.Save()
 
             Write-Host ""
-            Write-Host "[2/6] メイン判定を training_current 用に書き出し" -ForegroundColor Yellow
+            Write-Host "[3/6] メイン判定を training_current 用に書き出し" -ForegroundColor Yellow
 
             $main = $book.Worksheets.Item("メイン判定")
             $rowsOut = $deRows
-            $colsOut = 89
+            $colsOut = 123
 
             if ($rowsOut -lt 1) {
                 Fail "メイン判定の出力行数が0です。出馬表貼付結果を確認してください。"
@@ -273,10 +293,13 @@ try {
 
                 # PowerShell + Excel COM compatibility:
                 # use A1-style range to avoid DISP_E_TYPEMISMATCH.
-                $lastCell = "CK$rowsOut"
+                $lastCell = "DS$rowsOut"
                 $srcRange = $main.Range("A1:$lastCell")
                 $dstRange = $tmpSheet.Range("A1:$lastCell")
                 $dstRange.Value2 = $srcRange.Value2
+                $tmpSheet.Range("DF2:DG$rowsOut").NumberFormat = "0.00000000000000"
+                $tmpSheet.Range("DJ2:DN$rowsOut").NumberFormat = "0.00000000000000"
+                $tmpSheet.Range("DF:DO").ColumnWidth = 23
 
                 if (Test-Path $rawExport) {
                     Remove-Item $rawExport -Force
@@ -332,21 +355,8 @@ try {
         )
 
         Write-Host ""
-        Write-Host "[3/6] A3履歴を更新" -ForegroundColor Yellow
+        Write-Host "[4/6] A3履歴を更新" -ForegroundColor Yellow
         Run-Python -PyArgs @("scripts/update_a3_history.py")
-    }
-
-    if (-not $SkipHistory) {
-        Write-Host ""
-        Write-Host "[4/6] RaceDevelopment history_seed を差分更新" -ForegroundColor Yellow
-
-        Run-Python -PyArgs @(
-            "scripts/update_history_seed.py",
-            "--horse", $horse.FullName,
-            "--race", $race.FullName,
-            "--master", (RepoPath $Cfg.history_master),
-            "--backup-dir", (RepoPath $Cfg.backup_dir)
-        )
     }
 
     Write-Host ""

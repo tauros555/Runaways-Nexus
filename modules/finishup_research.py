@@ -123,7 +123,10 @@ def features(t:pd.DataFrame,wood:pd.DataFrame,races:pd.DataFrame)->pd.DataFrame:
     rk['_r']=num(rk['R'])
     rk=rk[['_date','_place','_r','クラスコード']].drop_duplicates(['_date','_place','_r'],keep='last')
     x['_place']=x['場所'].astype(str).str.strip();x['_r']=num(x['R'])
+    linked_class=x.pop('クラスコード') if 'クラスコード' in x else None
     x=x.merge(rk,on=['_date','_place','_r'],how='left',validate='many_to_one')
+    if linked_class is not None:
+        x['クラスコード']=num(x['クラスコード']).fillna(num(linked_class))
     x['grade']=num(x['クラスコード']).map(GRADE)
     fallback=x['レース名'].map(race_name_grade)
     x['grade']=x['grade'].fillna(fallback)

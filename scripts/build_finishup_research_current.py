@@ -110,6 +110,7 @@ def main():
     race=pd.DataFrame(columns=['年月日','場所','R','クラスコード'])
     if opt.race and opt.race.exists():
         race=read_any(opt.race,dtype=str,header=None)
+        if race.shape[1]==82:race=race.iloc[:,:len(RACE_HEADERS)].copy()
         if race.shape[1]!=len(RACE_HEADERS):raise ValueError(f'レースデータの列数: {race.shape[1]} / 想定: {len(RACE_HEADERS)}')
         race.columns=RACE_HEADERS
         yy=pd.to_numeric(race['年'],errors='coerce');yy=yy.where(yy>=1000,yy+2000)
@@ -131,3 +132,4 @@ def main():
     print('未算出内訳',out.loc[out.status.ne('算出'),'status'].value_counts().to_dict())
 
 if __name__=='__main__':main()
+

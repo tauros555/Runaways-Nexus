@@ -1,3 +1,5 @@
+import os
+os.environ.setdefault("OMP_NUM_THREADS","1")
 from pathlib import Path
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -12,11 +14,10 @@ from modules.pedigree_core import load_masters, evaluate_pedigree_core
 from modules.partner_compatibility import anchor_candidates, rank_partners
 from modules.nexus_partner_v4 import build_partner_recommendations
 from modules.race_development_core import load_rd_data, run_race_development
-from modules.nexus_probability import calculate_base_scores, apply_surface_adjustment
-from modules.day_bias import estimate_same_day_bias, add_bias_fit
+from modules.nexus_probability import add_training_features
 from modules.odds import fetch_win_odds
 from modules.value import add_value_metrics
-from modules.jra_track import fetch_jra_track_conditions, cushion_to_nexus_band
+from modules.jra_track import fetch_jra_track_conditions
 from modules.m_bloodline import FILES as M_BLOODLINE_FILES, load_m_bundle, evaluate_m, attach_m_signature, add_distance_m
 from modules.m_autogen import ensure_current_horses
 from modules.data_refresh import dataset_status, dataset_signature, sync_inbox
@@ -29,7 +30,11 @@ from rd_modules.route_bias import render_route_grid
 BASE=Path(__file__).resolve().parent
 DATA=BASE/"data"/"training_current.csv"
 A3_HISTORY=BASE/"data"/"a3_history.csv"
-HEADER_IMAGE=BASE/"assets"/"runaways_nexus_header.jpeg"
+from modules.nexus_link import link_cards,attach_links,cached,FIELDS,HISTORY
+from modules.nexus_d import EXTRA
+from modules.d_partner import recommend
+from modules import nexus_s, nexus_policy
+from modules.crown_rules import num
 
 st.set_page_config(page_title="Runaway's Nexus",page_icon="🏇",layout="wide")
 
@@ -54,10 +59,7 @@ div.stButton>button{border:1px solid #2e95b8;border-radius:10px;background:#0b29
 </style>
 """,unsafe_allow_html=True)
 
-if HEADER_IMAGE.exists():
-    st.image(str(HEADER_IMAGE), use_container_width=True)
-else:
-    st.markdown("<p class='n-title'>Runaway’s Nexus</p><p class='n-sub'>Training × M Bloodline × Race Development × Track × Odds</p>",unsafe_allow_html=True)
+st.title("Runaway's Nexus")
 
 def _positive(v):
     s=str(v).strip().lower()
@@ -85,7 +87,23 @@ def get_training(signature=None):
     # signature は Streamlit のキャッシュキーに含める。
     # 引数名を "_" で始めると Streamlit がハッシュ対象から除外するため、
     # 更新済みCSVを読まず古いDataFrameが残る。
-    return load_training(DATA,A3_HISTORY)
+    rows=load_training(DATA,A3_HISTORY)
+    # Legacy exports lack D data. Build once and retain only the small card table in this cache.
+    need=[]
+    for _,g in rows.groupby(["年月日","場所","R"]):
+        if "取込D状態" not in g or g["取込D状態"].isna().any():
+            need.extend(g.index)
+        elif g["取込D勝順"].notna().any() and cached(g) is None:
+            need.extend(g.index)
+    if need:
+        h,_,_=get_rd(_file_signature(HISTORY))
+        sub=rows.loc[need].copy()
+        sub=attach_links(sub,link_cards(sub,h))
+        rows=sub if len(need)==len(rows) else pd.concat([rows.drop(index=need),sub],sort=False).sort_index()
+    for c in FIELDS:
+        if c in rows and c not in ("取込Mコース","取込D状態","取込照合"):
+            rows[c]=pd.to_numeric(rows[c],errors="coerce")
+    return rows
 
 @st.cache_data(show_spinner="M血統マスタ読込中...")
 def get_m(signature=None):
@@ -96,7 +114,7 @@ def get_m(signature=None):
 def get_pedigree():
     return load_masters()
 
-@st.cache_data(show_spinner="Race Simulator履歴読込中...")
+@st.cache_resource(show_spinner="Race Simulator履歴読込中...",max_entries=1)
 def get_rd(signature=None):
     # history_seed 等の更新時も自動でキャッシュを切り替える。
     return load_rd_data()
@@ -180,13 +198,27 @@ def detail_training(r):
 def scenario_jp(code):
     return {"SLOW":"S","EVEN":"M","HIGH":"H","SPRINT_FINISH":"上がり勝負","LONG_SPURT":"ロンスパ"}.get(str(code),str(code))
 
+def unadjusted_scores(merged, engine):
+    # Only the selected engine supplies probabilities. MC still needs the flags for partner selection.
+    use_d = engine == "D_all"
+    out = merged.copy() if use_d else add_training_features(merged)
+    col = "D勝率" if use_d else "MC勝率"
+    p = pd.to_numeric(out[col], errors="coerce")
+    if not p.between(0, 1).all() or (use_d and abs(float(p.sum()) - 1) > .0002):
+        raise ValueError(f"{col}に欠損または異常があります。出馬表と予測データを確認してください。")
+    out["final_nexus_prob"] = p
+    if use_d:
+        out["MC勝率"] = p
+        out["MC複勝率"] = out["D複勝率"]
+    return out
+
 def expected_market(odds):
     o=pd.to_numeric(odds,errors="coerce")
     inv=1/o
     return inv/inv.sum() if inv.notna().any() else pd.Series(np.nan,index=o.index)
 
 @st.cache_data(show_spinner=False,max_entries=8)
-def get_today_pick_cards(pick_date,source_signature,_day,_bundle,_db_current,_db_master):
+def get_today_pick_cards(pick_date,source_signature,_day):
     # The inputs prefixed with "_" are large data objects. Their file signatures
     # are included in source_signature so only updated data rebuilds the cards.
     race_cards={}
@@ -195,20 +227,18 @@ def get_today_pick_cards(pick_date,source_signature,_day,_bundle,_db_current,_db
     for (place,rno),g in _day.groupby(["場所","R"],sort=True):
         surface=str(g["芝・ダ"].iloc[0]); distance=int(pd.to_numeric(g["距離"],errors="coerce").iloc[0])
         race_name=str(g["レース名"].iloc[0])
-        me=evaluate_m(g,place,distance,surface,bundle=_bundle)
-        gg=g.merge(me,on="馬番",how="left")
-        gg=attach_day_before_training(gg,_db_current,_db_master)
-        gg=apply_trainer_rules(gg)
-        gg=apply_course_judgement(gg)
+        gg=apply_trainer_rules(g)
         gg=add_crown_flags(gg)
         horses=[]
         for _,r in gg.iterrows():
-            crown_reasons=[z.strip() for z in str(r.get("crown_reasons","")).split("/") if z.strip()]
+            crown_reasons=[z.strip() for z in str(r.get("crown_reasons","")).split(" / ") if z.strip()]
             reasons=[]
             if _positive(r.get("A3高勝率Lap","")):
                 reasons.append("高勝率A3")
-            if _positive(r.get("nagori_a3",False)):
-                reasons.append("🟣 なごりA3")
+            if r["研究"]:reasons.append(r["研究"])
+            if r["警戒"] and r["crown_flag"]:reasons.append(r["警戒"])
+            if num(r.get("取込D勝順")) and r["crown_flag"]:
+                reasons.append(f"D勝{int(r['取込D勝順'])}位・複{int(r['取込D複順'])}位")
             if _positive(r.get("調教師判定_正式",r.get("調教師判定",""))):
                 reasons.append("調教師判定○")
             reasons=list(dict.fromkeys(reasons))
@@ -236,11 +266,10 @@ auto_import_messages=sync_inbox()
 # sync_inbox() 後のファイル状態でシグネチャを作る。
 # training_current.csv / a3_history.csv は専用シグネチャで即時更新を検知。
 data_sig=dataset_signature()
-training_sig=_training_signature()
+training_sig=_training_signature()+"|"+_file_signature(HISTORY)+"|"+_file_signature(EXTRA)
 
 df=get_training(training_sig)
 df=attach_finishup_research(df,BASE/'data'/'finishup_research_current.csv')
-mb=get_m(data_sig)
 db_current,db_master=load_day_before_bundle()
 
 # ---------------------------------------------------------
@@ -289,33 +318,48 @@ pick_sources=[DATA,A3_HISTORY,BASE/"data"/"finishup_research_current.csv",
               BASE/"data"/"day_before_training_effect_master.csv"]
 pick_sources += list(M_BLOODLINE_FILES.values())
 pick_sources.append(BASE/"data"/"nexus_m"/"generated_runner_m.csv")
-pick_signature="|".join(_file_signature(p) for p in pick_sources)
-race_cards=get_today_pick_cards(pick_date,pick_signature,day,mb,db_current,db_master)
+pick_signature=training_sig+"|"+"|".join(_file_signature(p) for p in pick_sources)
+live_pick=st.checkbox("PICKの単勝オッズをオンライン取得",value=False)
+for (p,n),g in day.groupby(["場所","R"]):
+    state_key=f"odds_data_{pick_date}_{p}_{n}_{training_sig}"
+    odds=st.session_state.get(state_key,{})
+    if live_pick:
+        sig=tuple((int(z["馬番"]),str(z["馬名"])) for _,z in g.iterrows())
+        try:
+            odds,_=get_pick_win_odds(pick_date,p,int(n),sig)
+        except Exception:
+            continue
+        if odds:st.session_state[state_key]=odds
+    if isinstance(odds,dict) and odds:
+        for idx,r in g.iterrows():
+            entry=odds.get(int(r["馬番"])) or {}
+            if isinstance(entry,dict) and num(entry.get("odds"))>=1:
+                day.at[idx,"取込単勝"]=float(entry["odds"])
+                df.at[idx,"取込単勝"]=float(entry["odds"])
+pick_signature+=str(day["取込単勝"].tolist()) if "取込単勝" in day else ""
+if "取込D勝順" in day:
+    st.caption(f"D計算済み {day['取込D勝順'].notna().sum()} / {len(day)}頭 ｜ 単勝未取得時は3倍未満の条件を保留")
 
+race_cards=get_today_pick_cards(pick_date,pick_signature,day)
+
+if "取込D状態" in day:
+    with st.expander("Dの計算状況と未取得項目"):
+        progress=day.groupby(["場所","R","取込D状態"],dropna=False).size().rename("頭数").reset_index()
+        st.dataframe(progress,use_container_width=True,hide_index=True)
+        st.caption("Dの複順は3着以内確率の順位。前走の調教記録がない場合は、なごり判定を保留します。")
 if not race_cards:
     st.info("この開催日に正式採用済みの注目条件該当馬はありません。")
 else:
-    top_odds_cache={}
     for (place,rno),card in race_cards.items():
-        rg=day[(day["場所"].astype(str)==place)&(pd.to_numeric(day["R"],errors="coerce")==rno)]
-        horse_signature=tuple((int(z["馬番"]),str(z["馬名"]))
-                              for _,z in rg.iterrows() if pd.notna(z.get("馬番")))
-        try:
-            od,_=get_pick_win_odds(pick_date,place,rno,horse_signature)
-        except Exception:
-            od={}
-        top_odds_cache[(place,rno)]=od if isinstance(od,dict) else {}
-
-    for (place,rno),card in race_cards.items():
+        pick_key=nexus_policy.course(place,card['surface'],card['distance'])
+        pick_note=nexus_policy.notice(pick_key)
         horse_html=[]
-        race_odds=top_odds_cache.get((place,rno),{})
+
         for item in card["horses"]:
             r=item["row"]; reasons=item["reasons"]
             crown_reasons=item.get("crown_reasons",[])
             crown_mark=item.get("crown_mark","") or ("👑" if crown_reasons else "")
-            hdata=race_odds.get(int(r["馬番"]),{})
-            hdata=hdata if isinstance(hdata,dict) else {}
-            od=hdata.get("odds")
+            od=num(r.get("取込単勝")) or None
             odds_text=f"{float(od):.1f}倍" if od is not None else "未取得"
             # 追加クラウン理由側に既に👑が含まれる場合も二重表示しない。
             crown_labels=[str(z).lstrip("👑").strip() for z in crown_reasons]
@@ -328,10 +372,10 @@ else:
 
             training_reason=any(
                 z in reasons
-                for z in ["高勝率A3","🟣 なごりA3","通常A3","調教師判定○","調教師◎","調教コース◎","B3"]
+                for z in ["高勝率A3","通常A3","調教師判定○","調教師◎","調教コース◎","B3"]
             )
             person_parts=[]
-            if training_reason and trainer_name:
+            if (crown_reasons or training_reason) and trainer_name:
                 person_parts.append(f"調教師 {trainer_name}")
             if jockey_name:
                 person_parts.append(f"騎手 {jockey_name}")
@@ -347,11 +391,12 @@ else:
         st.markdown(
             f"<div class='pick pick-hot'><b>{place}{rno}R {card['race_name']}</b> "
             f"<span class='small'>{card['surface']}{card['distance']}m｜{len(card['horses'])}頭該当</span>"
+            + (f"<div style='margin:8px 0;padding:9px 12px;background:#fff1cc;color:#773500;border-left:4px solid #df8200;font-weight:800'>{pick_note}</div>" if pick_note else "")
             + "".join(horse_html) + "</div>",
             unsafe_allow_html=True
         )
 
-st.caption("※ 注目抽出：高勝率A3 / 🟣 なごりA3 / 最新の調教師判定○ / 正式クラウン。旧M×コース単独条件では抽出しません。TODAY’S NEXUS PICKは閲覧フィルターではなく、注目馬がいないレースも下の全レース選択から開けます。")
+st.caption("👑 クラウン ｜ 🔥 単勝型・強化 ｜ 💣 短距離強化 ｜ 📝 継続研究 ｜ ☠️ 警戒。一般の調教師判定○と高勝率A3も区別して表示。")
 st.divider()
 
 # ---------------------------------------------------------
@@ -525,19 +570,33 @@ pre["調教"]=pre.apply(training_mark,axis=1)
 pre["前日追い"]=pre["前日追い表示"].fillna("")
 pre["M血統"]=pre["M表示"].fillna("－")
 pre["展開"]="－"
-pre["勝率"]="－"
-pre["単勝"]="－"
+pre["単勝"]=pre.get("取込単勝","－")
 pre["王冠"]=pre["crown_mark"].fillna("")
 pre["厩舎"]=pre["厩舎タイプ"].fillna("")
 pre["コース"]=pre["コース調教役割"].fillna("")
-precols=[c for c in ["馬番","馬名","王冠","騎手","調教師","所属","調教","厩舎","コース","前日追い","M血統","展開","勝率","単勝"] if c in pre.columns]
+precols=[c for c in ["馬番","馬名","王冠","警戒","研究","騎手","調教師","所属","調教","厩舎","コース","前日追い","M血統","展開","単勝"] if c in pre.columns]
 st.dataframe(pre[precols],use_container_width=True,hide_index=True)
 st.caption("M血統：◎=正式採用級のプラス条件（現馬場で強い逆風があれば○へ） / ○=プラス適性 / △=中立・保留 / ×=再現性あるマイナス / －=今回参照条件なし / 未=M未付与")
 
 # ---------------------------------------------------------
 # 5. ANALYZE / AUTO-MANUAL SIMULATOR
 # ---------------------------------------------------------
-st.markdown("### Race Simulator")
+from modules.nexus_d import CLASSES, infer_class
+st.markdown("### Race Simulator D")
+st.caption("AUTO は平地の非新馬戦で D_all を使用。MANUAL は従来の MC で展開を再計算します。")
+with st.expander("Dの入力確認・斤量の補足"):
+    cls0=infer_class(cur)
+    cls=st.selectbox("クラス（不明時は選択）",list(CLASSES),index=list(CLASSES).index(cls0),
+                     format_func=CLASSES.get,key=f"d_class_{race_key}")
+    weights=cur[["馬番","馬名"]].copy()
+    weights["斤量"]=pd.to_numeric(cur.get("斤量",np.nan),errors="coerce").astype(float) if "斤量" in cur else np.nan
+    weights=st.data_editor(weights,hide_index=True,disabled=["馬番","馬名"],
+        column_config={"斤量":st.column_config.NumberColumn("斤量",min_value=35.,max_value=80.,step=0.5)},
+        key=f"d_kg_{race_key}_{training_sig}")
+    st.caption("空欄の斤量は学習時中央値を使用。入力後は分析を実行してください。")
+d_card=cur.copy()
+d_card["クラスコード"]=cls or np.nan
+d_card["斤量"]=weights["斤量"].to_numpy()
 mode=st.segmented_control("展開モード",["AUTO","MANUAL"],default="AUTO",key=f"sim_mode_{race_key}")
 manual_scenario=None; manual_leaders=[]; manual_positions={}
 if mode=="MANUAL":
@@ -552,34 +611,48 @@ if mode=="MANUAL":
                              key=f"pos_{race_key}_{no}")
             if val!="AUTO": manual_positions[no]=val
 
+d_signature=("agi_s_v1",data_sig,training_sig,_file_signature(EXTRA),cls,tuple(weights["斤量"].fillna(-1)),mode,
+             str(manual_scenario),str(manual_positions),str(manual_leaders))
 run_label="再シミュレーション" if mode=="MANUAL" else "Nexus分析を実行"
 if st.button(f"▶ {run_label}",type="primary",use_container_width=True,key=f"run_{race_key}"):
     with st.spinner("Race Simulator / Nexus計算中..."):
-        hist,rd_course,thresholds=get_rd(dataset_signature())
+        hist,rd_course,thresholds=get_rd(_file_signature(HISTORY))
         rd,raceinfo,scenario=run_race_development(
-            cur,hist,rd_course,thresholds,n_sims=10000,route_bias="フラット",
+            d_card,hist,rd_course,thresholds,n_sims=10000,route_bias="フラット",
             manual_scenario=manual_scenario if mode=="MANUAL" else None,
             manual_leaders=manual_leaders if mode=="MANUAL" else None,
             manual_positions=manual_positions if mode=="MANUAL" else None,
         )
-        turf,dirt,ped_course=get_pedigree()
-        ped=evaluate_pedigree_core(cur,turf,dirt,ped_course)
-        merged=cur.merge(ped,on="馬番",how="left").merge(rd,on=["馬番","馬名"],how="left")
+        # Pedigree labels are needed for legacy MC partner compatibility only.
+        inputs=cur
+        if scenario.get("engine")!="D_all":
+            turf,dirt,ped_course=get_pedigree()
+            ped=evaluate_pedigree_core(cur,turf,dirt,ped_course)
+            inputs=cur.merge(ped,on="馬番",how="left",validate="one_to_one")
+        merged=inputs.merge(rd,on=["馬番","馬名"],how="left",validate="one_to_one")
         merged=attach_m_signature(merged,mb)
         merged=add_distance_m(merged,mb)
-        nexus=calculate_base_scores(merged)
+        nexus=unadjusted_scores(merged,scenario.get("engine"))
+        if scenario.get('engine')=='D_all':
+            scenario['notes']=list(scenario.get('notes') or [])
+            try:
+                nexus=nexus_s.attach(nexus,d_card,hist,rd,scenario['notes'])
+            except Exception as exc:
+                scenario['notes'].append('AGI算出保留 '+str(exc))
         st.session_state[f"nexus_{race_key}"]=nexus
         st.session_state[f"raceinfo_{race_key}"]=raceinfo
         st.session_state[f"scenario_{race_key}"]=scenario
         st.session_state[f"simstate_{race_key}"]=mode
+        st.session_state[f"d_signature_{race_key}"]=d_signature
 
-if st.button("自動予測に戻す",use_container_width=False,key=f"reset_auto_{race_key}"):
-    st.session_state[f"sim_mode_{race_key}"]="AUTO"
+if st.button("自動予測に戻す",use_container_width=False,key=f"reset_auto_{race_key}",on_click=lambda:st.session_state.update({f"sim_mode_{race_key}":"AUTO"})):
     st.rerun()
 
 nexus=st.session_state.get(f"nexus_{race_key}")
+if st.session_state.get(f"d_signature_{race_key}")!=d_signature:
+    nexus=None
 if nexus is None:
-    st.info("Nexus分析を実行すると、勝率・相手・隊列・FINAL NEXUSを表示します。")
+    st.info("Nexus分析を実行すると、勝率・相手・隊列を表示します。")
     st.stop()
 
 raceinfo=st.session_state.get(f"raceinfo_{race_key}",{})
@@ -587,106 +660,33 @@ scenario=st.session_state.get(f"scenario_{race_key}",{})
 simstate=st.session_state.get(f"simstate_{race_key}","AUTO")
 
 m1,m2,m3,m4=st.columns(4)
-m1.metric("展開",simstate)
+if scenario.get("engine")=="D_all":
+    st.caption(f"D_all v0.2 ｜ 参照履歴 {scenario['last']} まで ｜ D先行圧 {scenario['level']} ({scenario['pressure']:.3f}) ｜ Dの予測値をそのまま表示。複勝率は頭数にかかわらず3着以内の確率。")
+    if scenario.get("precomputed"): st.caption("出馬表と照合済みのD事前計算を使用")
+    if scenario["notes"]:
+        st.warning("D入力補完　" + " / ".join(scenario["notes"]))
+else:
+    st.info("従来MCを使用　" + scenario.get("fallback",""))
+m1.metric("展開",simstate+" / "+scenario.get("engine","MC"))
 m2.metric("想定ペース",scenario_jp(scenario.get("PredictedScenario","-")))
 m3.metric("LeadPressure",raceinfo.get("先行圧力","-"))
 m4.metric("LeadCompetition",f"{float(raceinfo.get('LeadCompetitionIndex_v2',0)):.3f}")
 
 # ---------------------------------------------------------
-# Surface / Day Bias
-# ---------------------------------------------------------
-st.markdown("### 当日Bias")
-
-hist,_,_=get_rd(dataset_signature())
-auto_bias=estimate_same_day_bias(hist,d,venue,surface,race_no)
-
-bias_mode=st.segmented_control(
-    "Biasモード",
-    ["AUTO (Past-Only)","手動"],
-    default="AUTO (Past-Only)",
-    key=f"bias_mode_{race_key}",
-)
-
-fb_map={
-    "前有利":1.0,
-    "やや前有利":0.5,
-    "フラット":0.0,
-    "やや差し有利":-0.5,
-    "差し有利":-1.0,
-}
-io_map={
-    "内有利":1.0,
-    "やや内有利":0.5,
-    "フラット":0.0,
-    "やや外有利":-0.5,
-    "外有利":-1.0,
-}
-
-if bias_mode=="AUTO (Past-Only)":
-    fb_bias=float(auto_bias.get("front_back_bias",0.0) or 0.0)
-    io_bias=float(auto_bias.get("inside_outside_bias",0.0) or 0.0)
-
-    b1,b2,b3=st.columns(3)
-    b1.metric("前後Bias",str(auto_bias.get("label_fb","フラット")),f"{fb_bias:+.2f}")
-    b2.metric("内外Bias",str(auto_bias.get("label_io","フラット")),f"{io_bias:+.2f}")
-    b3.metric("参照済みレース",f"{int(auto_bias.get('sample_races',0) or 0)}R")
-
-    st.caption("AUTOは同日・同競馬場・同芝ダートの当該レース以前の結果だけで推定します。")
-else:
-    b1,b2=st.columns(2)
-
-    auto_fb_label=str(auto_bias.get("label_fb","フラット"))
-    auto_io_label=str(auto_bias.get("label_io","フラット"))
-    if auto_fb_label not in fb_map:
-        auto_fb_label="フラット"
-    if auto_io_label not in io_map:
-        auto_io_label="フラット"
-
-    fb_labels=list(fb_map.keys())
-    io_labels=list(io_map.keys())
-
-    fb_label=b1.selectbox(
-        "前後Bias手動",
-        fb_labels,
-        index=fb_labels.index(auto_fb_label),
-        key=f"fb_manual_{race_key}",
-    )
-    io_label=b2.selectbox(
-        "内外Bias手動",
-        io_labels,
-        index=io_labels.index(auto_io_label),
-        key=f"io_manual_{race_key}",
-    )
-
-    fb_bias=fb_map[fb_label]
-    io_bias=io_map[io_label]
-
-    st.caption(
-        f"AUTO参考値：前後 {auto_fb_label} / 内外 {auto_io_label} "
-        f"（参照 {int(auto_bias.get('sample_races',0) or 0)}R）"
-    )
-
-with_bias=add_bias_fit(nexus,fb_bias,io_bias)
-final=apply_surface_adjustment(
-    with_bias,
-    surface=surface,
-    going=going,
-    cushion_band=cushion_to_nexus_band(cushion) if surface=="芝" and cushion is not None else None,
-    front_back_fit_col="front_back_fit",
-    inside_outside_fit_col="inside_outside_fit",
-)
+# Use the unmodified simulator output for the market comparison and all displays.
+final=nexus.copy()
 final=final.merge(m_eval[["馬番","M評価","M表示","M付与状態","M補完待ち","M×コース","M_STRICT_110","M_STRICT_REASON"]],on="馬番",how="left",suffixes=("","_m"))
 
 # ---------------------------------------------------------
 # 6. ODDS + PROBABILITY / VALUE
 # ---------------------------------------------------------
-st.markdown("### 勝率計算")
+st.markdown("### 単勝オッズ")
 
 # IMPORTANT:
 # オッズ保存用session_stateと更新ボタンのkeyを完全分離する。
 # 旧版では同一keyを使っていたため、buttonのbool値がodds辞書を上書きして
 # AttributeError: 'bool' object has no attribute 'get' が発生していた。
-odds_key=f"odds_data_{race_key}"
+odds_key=f"odds_data_{race_key}_{training_sig}"
 odds_refresh_key=f"odds_refresh_{race_key}"
 
 refresh=st.button(
@@ -700,7 +700,7 @@ if not isinstance(cached_odds,dict):
     cached_odds={}
     st.session_state[odds_key]={}
 
-if refresh or not cached_odds:
+if refresh:
     horses=[
         {"horse_no":int(r["馬番"]),"horse_name":str(r["馬名"])}
         for _,r in current.iterrows()
@@ -715,6 +715,7 @@ if refresh or not cached_odds:
     st.session_state[odds_key]=data if isinstance(data,dict) else {}
     st.session_state[f"odds_err_{race_key}"]=errs
     cached_odds=st.session_state[odds_key]
+    st.rerun()
 
 odds_data=cached_odds if isinstance(cached_odds,dict) else {}
 
@@ -726,24 +727,32 @@ def _odds_item(horse_no):
 
 val=final.copy()
 val["単勝オッズ"]=val["馬番"].map(lambda n:_odds_item(n).get("odds"))
+if "取込単勝" in val:
+    val["単勝オッズ"]=pd.to_numeric(val["単勝オッズ"],errors="coerce").fillna(pd.to_numeric(val["取込単勝"],errors="coerce"))
+val=add_crown_flags(val,use_link=False)
 val["人気"]=val["馬番"].map(lambda n:_odds_item(n).get("popularity"))
 val=add_value_metrics(val,odds_col="単勝オッズ",prob_col="final_nexus_prob")
-val["推定勝率"]=(pd.to_numeric(val["final_nexus_prob"],errors="coerce")*100).round(1)
-val["シミュ勝率"]=(pd.to_numeric(val.get("MC勝率",pd.Series(np.nan,index=val.index)),errors="coerce")*100).round(1)
-val["市場期待"]= (expected_market(val["単勝オッズ"])*100).round(1)
-val["差pt"]=(val["推定勝率"]-val["市場期待"]).round(1)
-if "MC複勝率" in val.columns:
-    val["複勝圏確率"]=(pd.to_numeric(val["MC複勝率"],errors="coerce")*100).round(1)
-else:
-    val["複勝圏確率"]=np.nan
-
-probcols=[c for c in ["馬番","馬名","推定勝率","シミュ勝率","複勝圏確率","市場期待","差pt","単勝オッズ","VALUE"] if c in val.columns]
-st.dataframe(val[probcols].sort_values("推定勝率",ascending=False),use_container_width=True,hide_index=True)
+is_d=scenario.get("engine")=="D_all" and "D勝順" in val
+val["シミュ勝率"]=(val["final_nexus_prob"]*100).round(1)
+val["複勝圏確率"]=(pd.to_numeric(val["MC複勝率"],errors="coerce")*100).round(1)
+market=expected_market(val["単勝オッズ"])
+val["市場期待"]=(market*100).round(1)
+val["差pt"]=((val["final_nexus_prob"]-market)*100).round(1)
+probcols=[c for c in ["馬番","馬名","D勝順","シミュ勝率","D複順","複勝圏確率","市場期待","差pt","単勝オッズ","Nexus適正オッズ","VALUE"] if c in val.columns]
+source="D" if is_d else "MC"
+with st.expander("市場オッズと"+source+"勝率を比較"):
+    st.caption("勝率・複勝率はシミュレーション出力。適正オッズは勝率の逆数、VALUEは勝率×単勝オッズ。")
+    display_cols={"シミュ勝率":source+"勝率%","複勝圏確率":source+"複勝率%","Nexus適正オッズ":source+"適正オッズ","市場期待":"市場期待%"}
+    shown=val.sort_values("D勝順") if is_d else val.sort_values("final_nexus_prob",ascending=False)
+    st.dataframe(shown[probcols].rename(columns=display_cols),use_container_width=True,hide_index=True)
 
 # ---------------------------------------------------------
 # 7. MAIN TABLE UPDATED
 # ---------------------------------------------------------
+policy_key=nexus_policy.course(cur.場所.iloc[0],cur["芝・ダ"].iloc[0],cur.距離.iloc[0])
+policy_note=nexus_policy.notice(policy_key)
 st.markdown("### 新・出馬表")
+if policy_note:st.warning(policy_note)
 main=val.copy()
 main["調教"]=main.apply(training_mark,axis=1)
 finishup_current=cur.set_index("馬番")
@@ -756,45 +765,120 @@ main["坂路1F"]=main["馬番"].map(pd.Series(hill_1f_marks.to_numpy(),index=cur
 main["前日追い"]=main["前日追い表示"].fillna("")
 main["M血統"]=main["M表示"].fillna("－")
 main["展開"]=main["展開評価"].fillna("－")
-main["勝率"]=main["推定勝率"].map(lambda z:f"{z:.1f}%" if pd.notna(z) else "－")
 main["シミュ勝率"]=main["シミュ勝率"].map(lambda z:f"{z:.1f}%" if pd.notna(z) else "－")
 main["単勝"]=pd.to_numeric(main["単勝オッズ"],errors="coerce").map(lambda z:f"{z:.1f}" if pd.notna(z) else "－")
 main["王冠"]=main["crown_mark"].fillna("")
 main["厩舎"]=main["厩舎タイプ"].fillna("")
 main["コース"]=main["コース調教役割"].fillna("")
-main_cols=[c for c in ["馬番","馬名","王冠","騎手","調教師","所属","調教","坂路1F","仕上げ指数","B1警告","厩舎","コース","前日追い","M血統","展開","勝率","シミュ勝率","単勝"] if c in main.columns]
-st.dataframe(main[main_cols],use_container_width=True,hide_index=True)
+is_d=scenario.get("engine")=="D_all" and "D勝順" in main
+if is_d:
+    main=recommend(main)
+    main["D勝率%"]=main["D勝率"].mul(100).round(1)
+    main["D3着内%"]=main["D複勝率"].mul(100).round(1)
+    main["D脚質"]=np.where(main["D位置"].isna(),"－",np.where(main["D位置"]>=.5,"前","後"))
+    main["B1警告"]=np.where(main.partner_b1,"⚠️B1",main["B1警告"])
+main_view=main.copy()
+main_view["冠の理由"]=main_view["crown_reasons"]
+if is_d:
+    for label,pct,rank in [("D勝率","D勝率%","D勝順"),("D複勝率","D3着内%","D複順"),("AGI","AGI%","AGI順")]:
+        if pct in main and rank in main:
+            main_view[label]=[f"{p:.1f}%{chr(9311+int(r))}" if pd.notna(p) and pd.notna(r) and 1<=r<=20 else "－" for p,r in zip(main[pct],main[rank])]
+    st.caption("丸数字はレース内順位。D複勝率は3着以内、AGIは上がり3Fが3位以内の予測確率。")
+    metrics=["D勝率","D複勝率","AGI","AGI注目","D脚質"]
+else:
+    metrics=["シミュ勝率"]
+main_cols=["馬番","馬名","王冠","警戒",*metrics,"調教","坂路1F","仕上げ指数","厩舎","コース","前日追い","M血統","展開","単勝"]
+main_view=main_view.reindex(columns=main_cols,fill_value="－").rename(columns={"厩舎":"厩舎判定","コース":"コース判定"})
+st.dataframe(main_view,use_container_width=True,hide_index=True)
 st.caption("坂路1F🥇＝当週水・木の坂路終い1Fがこのレースで最速。同タイムは全頭表示。")
+with st.expander("出走馬・クラウン・警戒の詳細"):
+    info=main.assign(冠の理由=main.crown_reasons)
+    st.dataframe(info[[k for k in ["馬番","馬名","騎手","調教師","所属","王冠","冠の理由","研究","警戒","B1警告"] if k in info]],hide_index=True,use_container_width=True)
+if is_d:
+    with st.expander("D・AGIの詳細と同距離の上がり時計"):
+        numeric=["馬番","馬名","D勝順","D勝率%","D複順","D3着内%","AGI順","AGI%","同距離上がり順","平均秒","対象走","D位置","D上がり","D余力"]
+        detail=main[[k for k in numeric if k in main]].round(3)
+        st.dataframe(detail,hide_index=True,use_container_width=True)
 
-# ---------------------------------------------------------
 # 8. RECOMMENDED PARTNERS
 # ---------------------------------------------------------
-st.markdown("### 推奨の相手")
-anchors=anchor_candidates(val)
-anchor_labels=[]; amap={}
-for _,r in anchors.iterrows():
-    no=int(r["馬番"])
-    lab=f"{no} {r['馬名']} {'◎候補' if bool(r.get('partner_anchor_eligible',False)) else ''}"
-    anchor_labels.append(lab); amap[lab]=no
-anchor_label=st.selectbox("本命・注目馬",anchor_labels,key=f"anchor_{race_key}")
-anchor_no=amap[anchor_label]
-partners=rank_partners(val,anchor_no,exclude_jirai=True)
-recs=build_partner_recommendations(main,partners,anchor_no,odds_data,max_total=5)
-st.caption("相手の優先表示：坂路1F最速（同タイム全頭） → レース全体のシミュレーター勝率1位。人気は参考情報。")
-mc_win_order=main.assign(_mc_win=pd.to_numeric(main["MC勝率"],errors="coerce")).dropna(subset=["_mc_win"]).sort_values(["_mc_win","馬番"],ascending=[False,True])
-if not mc_win_order.empty and int(mc_win_order.iloc[0]["馬番"])==anchor_no:
-    st.caption("勝率1位は選択中の軸馬自身です。勝率1位相手の馬連は購入対象外です。")
-if recs.empty:
-    st.info("相手候補がありません。")
+st.markdown("### クラウンの相手判定")
+if is_d:
+    plan=nexus_policy.select(main,policy_key)
+    if policy_note:
+        st.caption("見送り対象のため、相手推奨は表示しません。")
+    elif plan["判定"]=="対象外":
+        st.info("固定条件の対象外　"+plan["理由"])
+    else:
+        st.markdown("**"+plan["判定"]+"　"+plan["軸"]+" → "+plan["相手"]+"**")
+        st.caption(plan["理由"]+" ｜ 複数冠はD複最上位を軸に固定")
+        if plan["注意"]:st.info(plan["注意"])
+    tracking=pd.DataFrame([dict(開催日=str(cur["年月日"].iloc[0]),レース=int(cur["R"].iloc[0]),**plan)])
+    st.download_button("判定記録を保存（CSV）",tracking.to_csv(index=False).encode("utf-8-sig"),
+                       file_name=f"Nexus_{race_key}.csv",mime="text/csv",key=f"policy_{race_key}")
+    if not policy_note:
+        with st.expander("参考比較｜従来の本線と穴相手・軸の変更（固定判定には反映しません）"):
+            ordered=main.sort_values(["crown_flag","D複順","馬番"],ascending=[False,True,True])
+            crown_pairs=ordered.loc[ordered.crown_flag,["馬番","馬名","王冠","本線","穴相手","展開相性","本線理由","穴理由"]].copy()
+            if not crown_pairs.empty:
+                crown_pairs[["本線","穴相手"]]=crown_pairs[["本線","穴相手"]].replace("","該当なし")
+                st.dataframe(crown_pairs,hide_index=True,use_container_width=True)
+            labels={int(r["馬番"]):f"{r['crown_mark']} {int(r['馬番'])} {r['馬名']}" for _,r in ordered.iterrows()}
+            anchor_no=st.selectbox("軸馬（全馬から変更可）",list(labels),format_func=labels.get,key=f"d_anchor_{race_key}")
+            ax=main.loc[main.馬番.eq(anchor_no)].iloc[0]
+            a,b=st.columns(2)
+            a.markdown("**本線　"+(ax["本線"] or "該当なし")+"**")
+            a.caption(ax["本線理由"])
+            b.markdown("**穴相手　"+(ax["穴相手"] or "該当なし")+"**")
+            b.caption(ax["穴理由"]+"　"+ax["展開相性"])
+            st.caption("本線は予測位置を前後に二分し、同型内のD複最上位が全体3位以内。B1は繰り上げなし。穴は坂路最速の異型でD勝2～6位。M×は除外せず、相手のB1と併せて確認。")
+        if 'AGI' in main:
+            st.caption("AGIは上がり3Fが3位以内になる予測確率。AGI上位3頭のうちD複上位3頭と前方型（D位置0.5以上）を表示。同距離上がり順は同じ芝ダ・距離の直近最大3走の平均時計順。同タイムを含みます。")
+            st.markdown("#### 📝 研究用の組み合わせ")
+            st.caption("全クラウンが対象。従来の本線・穴相手には反映しません。")
+            try:
+                pairs=nexus_s.research(main)
+                if pairs.empty:st.caption("該当なし")
+                else:st.dataframe(pairs,hide_index=True,use_container_width=True)
+            except Exception as exc:st.warning("研究判定保留 "+str(exc))
+            try:
+                cr=nexus_s.cr_view(d_card,main)
+                if cr is not None:
+                    st.markdown("#### 📝 ダ1800m・1勝クラス")
+                    st.caption(cr[0])
+                    if cr[1] is not None:st.dataframe(cr[1],hide_index=True,use_container_width=True)
+            except Exception as exc:st.warning("C-R照合保留 "+str(exc))
+    partners=main[["馬番","馬名","D勝順","D複順","D位置","D上がり","D余力","坂路1F","B1警告","M血統","警戒"]].sort_values("D複順")
+elif policy_note:
+    partners=pd.DataFrame()
+    st.caption("見送り対象のため従来の相手候補も非表示です。")
 else:
-    for _,r in recs.iterrows():
-        pop=f"{int(r['人気'])}人気" if pd.notna(r["人気"]) else "人気不明"
-        odds=f"{float(r['単勝オッズ']):.1f}倍" if pd.notna(r["単勝オッズ"]) else "オッズ未取得"
-        st.markdown(
-            f"<div class='pick'><b>{int(r['馬番'])} {r['馬名']}</b> "
-            f"<span class='tag'>{r['区分']}</span><br>{r['理由']}<br>"
-            f"<span class='small'>{pop} / {odds}</span></div>",unsafe_allow_html=True
-        )
+    st.caption("D対象外または手動モード。従来の相手候補を表示中。")
+    anchors=anchor_candidates(val)
+    anchor_labels=[]; amap={}
+    for _,r in anchors.iterrows():
+        no=int(r["馬番"])
+        lab=f"{no} {r['馬名']} {'◎候補' if bool(r.get('partner_anchor_eligible',False)) else ''}"
+        anchor_labels.append(lab); amap[lab]=no
+    anchor_label=st.selectbox("本命・注目馬",anchor_labels,key=f"anchor_{race_key}")
+    anchor_no=amap[anchor_label]
+    partners=rank_partners(val,anchor_no,exclude_jirai=True)
+    recs=build_partner_recommendations(main,partners,anchor_no,odds_data,max_total=5)
+    st.caption("相手の優先表示：坂路1F最速（同タイム全頭） → レース全体のシミュレーター勝率1位。人気は参考情報。")
+    mc_win_order=main.assign(_mc_win=pd.to_numeric(main["MC勝率"],errors="coerce")).dropna(subset=["_mc_win"]).sort_values(["_mc_win","馬番"],ascending=[False,True])
+    if not mc_win_order.empty and int(mc_win_order.iloc[0]["馬番"])==anchor_no:
+        st.caption("勝率1位は選択中の軸馬自身です。勝率1位相手の馬連は購入対象外です。")
+    if recs.empty:
+        st.info("相手候補がありません。")
+    else:
+        for _,r in recs.iterrows():
+            pop=f"{int(r['人気'])}人気" if pd.notna(r["人気"]) else "人気不明"
+            odds=f"{float(r['単勝オッズ']):.1f}倍" if pd.notna(r["単勝オッズ"]) else "オッズ未取得"
+            st.markdown(
+                f"<div class='pick'><b>{int(r['馬番'])} {r['馬名']}</b> "
+                f"<span class='tag'>{r['区分']}</span><br>{r['理由']}<br>"
+                f"<span class='small'>{pop} / {odds}</span></div>",unsafe_allow_html=True
+            )
 
 # ---------------------------------------------------------
 # 9. ROUTE / SIMULATOR DETAILS
@@ -810,24 +894,6 @@ else:
     st.info("隊列表示列が不足しています。再シミュレーションしてください。")
 
 # ---------------------------------------------------------
-# 10. FINAL NEXUS TOP3
-# ---------------------------------------------------------
-st.markdown("### FINAL NEXUS TOP3")
-top3=val.sort_values(["final_nexus_prob","VALUE"],ascending=False,na_position="last").head(3)
-cols=st.columns(len(top3))
-for col,(_,r) in zip(cols,top3.iterrows()):
-    with col:
-        st.metric(f"{int(r['馬番'])} {r['馬名']}",f"{float(r['推定勝率']):.1f}%")
-        tags=[]
-        if int(r.get("crown_count",0) or 0)>0:
-            tags.append(str(r.get("crown_mark","👑")))
-        if training_mark(r)=="◎": tags.append("調教◎")
-        if str(r.get("M評価",""))=="◎": tags.append("M◎")
-        if str(r.get("展開評価",""))=="◎": tags.append("展開◎")
-        if pd.notna(r.get("VALUE")): tags.append(f"VALUE {float(r['VALUE']):.2f}")
-        st.caption(" / ".join(tags) if tags else "Nexus総合上位")
-
-# ---------------------------------------------------------
 # 11. DETAILS / COLLAPSIBLE
 # ---------------------------------------------------------
 st.markdown("### 詳細分析")
@@ -840,9 +906,9 @@ with st.expander("🐎 厩舎仕上げ指数（研究表示）",expanded=False):
     st.dataframe(view[cols],use_container_width=True,hide_index=True)
     if view['CSV調教師判定要確認'].any():
         st.warning('調教師判定CSVに計算エラーの馬がいます。該当馬の調教師判定○と最低5点の適用を確認してください。')
-    st.caption('判定CSVの時計が欠ける場合は同じ馬・厩舎・日付のh/w原票で補います。既存の調教判定・FINAL NEXUS・クラウンには加点しません。B1は警告を表示し点数を制限しません。函館・札幌と障害は対象外です。')
+    st.caption('判定CSVの時計が欠ける場合は同じ馬・厩舎・日付のh/w原票で補います。勝率への加点はありません。B1は警告を表示し点数を制限しません。函館・札幌と障害は対象外です。')
 with st.expander("👑 クラウンルール該当詳細",expanded=False):
-    crown_view=cur.copy()
+    crown_view=val.copy()
     crown_view=crown_view[pd.to_numeric(crown_view.get("crown_count",0),errors="coerce").fillna(0)>0]
     if crown_view.empty:
         st.info("このレースにクラウンルール該当馬はいません。")
@@ -866,7 +932,7 @@ with st.expander("厩舎判定詳細",expanded=False):
     td=cur.copy()
     show_cols=[c for c in ["馬番","馬名","調教師","調教師判定_正式","厩舎タイプ","厩舎信頼度","厩舎理由","厩舎統計"] if c in td.columns]
     st.dataframe(td[show_cols],use_container_width=True,hide_index=True)
-    st.caption("厩舎タイプは馬券用途の説明情報です。FINAL NEXUS/Coreへ固定加点せず、調教師判定との二重加点もしません。")
+    st.caption("厩舎タイプは馬券用途の説明情報です。シミュレーションの勝率には加点しません。")
 
 with st.expander("コース判定詳細",expanded=False):
     cd=cur.copy()
@@ -912,10 +978,7 @@ with st.expander("Simulator内部値",expanded=False):
                        "Pred4ScenarioRank","MC逃げ率","MC平均4角順位","PositionValue","展開評価"] if c in val.columns]
     st.dataframe(val[scols],use_container_width=True,hide_index=True)
 
-with st.expander("勝率計算詳細",expanded=False):
-    st.dataframe(val[probcols+[c for c in ["Nexus適正オッズ","VALUE判定"] if c in val.columns]],use_container_width=True,hide_index=True)
-
-with st.expander("推奨相手の算出根拠",expanded=False):
+with st.expander("相手評価の詳細",expanded=False):
     st.dataframe(partners,use_container_width=True,hide_index=True)
 
 st.caption("M血統・調教・展開はUI上で分離表示。M◎だから勝率へ固定加点する設計にはしていません。")
