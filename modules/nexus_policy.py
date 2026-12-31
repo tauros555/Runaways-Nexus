@@ -9,7 +9,7 @@ def course(place,surface,distance):
     return f'{str(place).strip()}{s}{int(distance)}'
 
 def notice(key):
-    if key in WATCH:return f'⚠️ 見｜{key}　{WATCH[key]}。クラウンの組み合わせは見送り'
+    if key in WATCH:return f'⚠️ 馬連・ワイド見｜{key}　単勝は判定対象外。馬連・ワイド合算で{WATCH[key]}'
     return ''
 
 def select(main,key):

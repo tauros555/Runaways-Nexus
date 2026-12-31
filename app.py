@@ -806,7 +806,7 @@ st.markdown("### クラウンの相手判定")
 if is_d:
     plan=nexus_policy.select(main,policy_key)
     if policy_note:
-        st.caption("見送り対象のため、相手推奨は表示しません。")
+        st.caption("馬連・ワイドを見送るため、相手推奨は表示しません。")
     elif plan["判定"]=="対象外":
         st.info("固定条件の対象外　"+plan["理由"])
     else:
@@ -851,7 +851,7 @@ if is_d:
     partners=main[["馬番","馬名","D勝順","D複順","D位置","D上がり","D余力","坂路1F","B1警告","M血統","警戒"]].sort_values("D複順")
 elif policy_note:
     partners=pd.DataFrame()
-    st.caption("見送り対象のため従来の相手候補も非表示です。")
+    st.caption("馬連・ワイドを見送るため、従来の相手候補も非表示です。")
 else:
     st.caption("D対象外または手動モード。従来の相手候補を表示中。")
     anchors=anchor_candidates(val)
