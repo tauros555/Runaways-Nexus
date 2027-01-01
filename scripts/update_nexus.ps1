@@ -106,6 +106,7 @@ function Paste-CsvToSheet(
             Fail "$SheetName : CSV列数=$cols / 想定=$ExpectedCols"
         }
 
+        if (($SheetName -eq "坂路調教表" -or $SheetName -eq "ウッド調教表") -and $rows -gt 60000) { Fail "比較用調教データはヘッダー込み6万行まで。直近3～4週に絞ってください" }
         $clearRows = [Math]::Max([int]$sheet.UsedRange.Rows.Count, $rows)
         $null = $sheet.Range(
             $sheet.Cells.Item(1,1),
@@ -297,6 +298,9 @@ try {
                 $srcRange = $main.Range("A1:$lastCell")
                 $dstRange = $tmpSheet.Range("A1:$lastCell")
                 $dstRange.Value2 = $srcRange.Value2
+                if ($main.Range("GC1").Value2 -ne "開催基準土曜") { Fail "正式版Excelを確認してください" }
+                $tmpSheet.Range("DT1:EQ$rowsOut").Value2 = $main.Range("GC1:GZ$rowsOut").Value2
+                $tmpSheet.Range("DT:EQ").ColumnWidth = 24
                 $tmpSheet.Range("DF2:DG$rowsOut").NumberFormat = "0.00000000000000"
                 $tmpSheet.Range("DJ2:DN$rowsOut").NumberFormat = "0.00000000000000"
                 $tmpSheet.Range("DF:DO").ColumnWidth = 23

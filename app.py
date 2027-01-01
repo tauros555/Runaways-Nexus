@@ -312,6 +312,16 @@ dates=sorted(pd.to_numeric(df["年月日"],errors="coerce").dropna().astype(int)
 pick_date=st.selectbox("注目開催日",dates,index=0,key="pick_date") if dates else None
 day=df[pd.to_numeric(df["年月日"],errors="coerce").eq(pick_date)].copy() if pick_date else df.iloc[:0].copy()
 
+if "正式王冠" in day:
+    with st.expander("中間金～月 ｜ 正式判定と旧土日の比較"):
+        st.caption("厩舎・クラウンに金～月を採用。一般コースの拡張と画像条件は参考。前週と当週は水木。Wは5F以上の終い1F。時計の0は記録なし。")
+        show_all=st.checkbox("全馬を表示",key="midweek_all")
+        sub_mid=day if show_all else day[day["判定差分"].fillna("").astype(str).str.strip().ne("")]
+        cols_mid=["場所","R","馬番","馬名","調教師","判定差分","画像該当","旧王冠","正式王冠","旧調教師","正式調教師","旧コース","参考コース","土日坂4F","金～月坂4F","金～月W5F","前週坂4F","当週坂4F","前週W終1F","当週W終1F","旧厩舎冠","正式厩舎冠","旧コース冠","正式コース冠","中間坂LAP1","中間坂終2区間"]
+        if sub_mid.empty:
+            st.caption("差分・画像条件の該当なし")
+        else:
+            st.dataframe(sub_mid[[c for c in cols_mid if c in sub_mid]].sort_values(["場所","R","馬番"]),hide_index=True)
 # 1レース=1カード。判定とオッズは別々にキャッシュする。
 pick_sources=[DATA,A3_HISTORY,BASE/"data"/"finishup_research_current.csv",
               BASE/"data"/"day_before_training_current.csv",

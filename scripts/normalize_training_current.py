@@ -28,6 +28,16 @@ def main() -> None:
     if df.shape[1] < len(HEADERS):
         raise ValueError(f"メイン判定の出力列が不足しています: {df.shape[1]} < {len(HEADERS)}")
     expected=['王冠', '件数', '厩舎', '独立', 'コース', 'なごり', 'シミュ', '研究', '警戒', '斤量', '頭数', '年齢', '取込単勝', '前走間隔日', '前走日', '前走A3', 'クラスコード', '取込D勝率', '取込D複勝率', '取込D勝順', '取込D複順', '取込D位置', '取込D上がり', '取込D余力', '取込D差pt', '取込D先行圧', '取込D履歴日', '取込D状態', '取込Mコース', '取込照合', '当週加速A3']
+    shadow = None
+    if df.shape[1] == 147:
+        names = ['開催基準土曜', '土日坂4F', '金～月坂4F', '金～月W5F', '前週坂4F', '当週坂4F', '前週W終1F', '当週W終1F', '連続坂57未満', '連続W12未満', '正式厩舎冠', '正式コース冠', '正式調教師', '参考コース', '画像該当', '正式王冠', '判定差分', '旧王冠', '旧調教師', '旧コース', '旧厩舎冠', '旧コース冠', '中間坂LAP1', '中間坂終2区間']
+        if list(df.iloc[0,123:]) != names:
+            raise ValueError("比較列の順序不一致")
+        shadow=df.iloc[1:,123:].copy()
+        shadow.columns=names
+        if shadow.fillna("").astype(str).apply(lambda s:s.str.startswith("#")).any().any():
+            raise ValueError("比較列にExcelエラーがあります")
+        df=df.iloc[:,:123].copy()
     if df.shape[1] == 123:
         if list(df.iloc[0,92:]) != expected:
             raise ValueError("連携列の順序または見出しが不正")
@@ -59,6 +69,13 @@ def main() -> None:
         df[k]=pd.to_numeric(df[k],errors="raise").astype(int)
     df = df.sort_values(["年月日", "場所", "R", "馬番"], kind="stable")
 
+    if shadow is not None:
+        sh=shadow.loc[df.index].copy()
+        dates=pd.to_datetime(df["年月日"].astype(str),format="%Y%m%d")
+        target=(dates-pd.to_timedelta((dates.dt.weekday-5)%7,unit="D")).dt.strftime("%Y%m%d")
+        if not sh["開催基準土曜"].eq(target).all():
+            raise ValueError("比較列の開催基準日不一致")
+        df=pd.concat([df,sh],axis=1)
     if ext is not None:
         import sys
         sys.path.insert(0,str(Path(__file__).resolve().parents[1]))

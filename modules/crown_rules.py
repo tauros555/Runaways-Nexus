@@ -63,6 +63,11 @@ def classify(row, gap=None, use_link=True):
     v=fastest(BC,BG)
     u=fastest(BB,BF)
     pw=fastest(AY,BA)
+    if "正式王冠" in row:
+        p=fastest(p,num(row.get("金～月坂4F")))
+        q=fastest(q,num(row.get("中間坂LAP1")))
+        last=fastest(last,num(row.get("中間坂終2区間")))
+        pw=fastest(pw,num(row.get("金～月W5F")))
     turf=surface=="芝"
     dirt=surface=="ダ"
     west=area=="栗"
