@@ -300,6 +300,10 @@ try {
                 $dstRange.Value2 = $srcRange.Value2
                 if ($main.Range("GC1").Value2 -ne "開催基準土曜") { Fail "正式版Excelを確認してください" }
                 $tmpSheet.Range("DT1:EQ$rowsOut").Value2 = $main.Range("GC1:GZ$rowsOut").Value2
+                # Keep the original trainer-rule aggregates in the legacy export.
+                if ($main.Range("GZ1").Value2 -ne "中間坂LAP2") { Fail "坂路修正版のExcelを確認してください" }
+                $tmpSheet.Range("EP2:EQ$rowsOut").Value2 = $main.Range("HP2:HQ$rowsOut").Value2
+                $tmpSheet.Range("EQ1").Value2 = "中間坂終2区間"
                 $tmpSheet.Range("DT:EQ").ColumnWidth = 24
                 $tmpSheet.Range("DF2:DG$rowsOut").NumberFormat = "0.00000000000000"
                 $tmpSheet.Range("DJ2:DN$rowsOut").NumberFormat = "0.00000000000000"
@@ -336,6 +340,7 @@ try {
             "--out", (RepoPath $Cfg.training_output)
         )
 
+        Run-Python -PyArgs @("tools/index27/attach.py", (RepoPath $Cfg.training_output), $de.FullName, $hill.FullName, $wood.FullName)
         # training_current.csv を正本として、別枠の研究用7点指数を生成。
         # 不足する前週ウッド4Fとレースクラスだけ原票CSVから補完する。
         $finishArgs = @(

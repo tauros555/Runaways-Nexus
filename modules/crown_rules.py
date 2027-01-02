@@ -2,7 +2,7 @@
 import math
 import pandas as pd
 
-TRAINERS=['加藤士津', '友道康夫', '吉岡辰弥', '四位洋文', '寺島良', '岡田稲男', '斎藤誠', '杉山晴紀', '松永幹夫', '森秀行', '牧浦充徳', '田島俊明', '稲垣幸雄', '竹内正洋', '辻野泰之', '鹿戸雄一']
+TRAINERS=['加藤士津', '友道康夫', '吉岡辰弥', '四位洋文', '寺島良', '岡田稲男', '斎藤誠', '杉山晴紀', '松永幹夫', '森秀行', '牧浦充徳', '田島俊明', '稲垣幸雄', '竹内正洋', '辻野泰之', '鹿戸雄一', '上原佑紀']
 ALIASES={'斉藤誠': '斎藤誠', '加藤志津': '加藤士津', '加藤士津八': '加藤士津', '加藤志津八': '加藤士津', '久保田貴士': '久保田貴'}
 
 def normalize_trainer(name):
@@ -157,6 +157,8 @@ def classify(row, gap=None, use_link=True):
         if True:
             label+="🔥"
         reasons.append(label)
+    if trainer=="上原佑紀" and 11 <= num(row.get("前週W終1F")) < 12 and 11 <= num(row.get("当週W終1F")) < 12:
+        reasons.append("上原佑紀 2週連続W11秒台")
     result["厩舎"]=" ＋ ".join(reasons)
     tc=bool(reasons)
     if reasons: hits.append(result["厩舎"])
@@ -242,6 +244,22 @@ def classify(row, gap=None, use_link=True):
         label="☠️厩舎D上位・地元前坂なし"
         reasons.append(label)
     result["警戒"]=" ＋ ".join(reasons)
+    # Training index v1.1: only pre-existing hits qualify for promotion
+    if 91 <= num(row.get("調教判定指数")) <= 100:
+        if hits and not any("🔥" in h for h in hits):
+            hits[0]+=" 🔥調教S昇格"
+        if surface=="芝" and (venue,dist) in {("小倉",1800),("京都",1400)}:
+            label=f"{venue}芝{int(dist)}・調教S"
+            hits.append(label)
+            result["コース"]=" ＋ ".join(filter(None,[result.get("コース"),label]))
+    # Kyoto turf 1400 independent hill double acceleration
+    if venue=="京都" and surface=="芝" and dist==1400:
+        mid4,mid2,mid1,now2,now1=(num(row.get("指数用"+c)) for c in
+            ("中坂Time1","中坂Lap2","中坂Lap1","当坂Lap2","当坂Lap1"))
+        if 0<mid4<57 and 0<mid1<mid2 and 0<now1<now2:
+            label="京都芝1400・中間坂57未満加速＋当週坂加速🔥"
+            hits.append(label)
+            result["コース"]=" ＋ ".join(filter(None,[result.get("コース"),label]))
     result.update(crown_reasons=" / ".join(hits),crown_count=len(hits),crown_flag=bool(hits),
                   crown_mark=("👑"+("×"+str(len(hits)) if len(hits)>1 else "")+
                               ("🔥" if any("🔥" in h for h in hits) else "")+

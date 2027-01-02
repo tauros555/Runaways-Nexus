@@ -243,6 +243,12 @@ def get_today_pick_cards(pick_date,source_signature,_day):
                 reasons.append("調教師判定○")
             reasons=list(dict.fromkeys(reasons))
             if crown_reasons or reasons:
+                idx_value=num(r.get("調教判定指数"))
+                if 1 <= idx_value <= 100:
+                    idx_grade=str(r.get("調教評価","")).strip()
+                    idx_rank=int(num(r.get("調教順位")))
+                    if idx_grade in ("S","A","B","C"):
+                        reasons.append(f"調教指数 {int(idx_value)}（{idx_grade}）" + (f"・{idx_rank}位" if idx_rank else ""))
                 horses.append({
                     "row":r,
                     "reasons":reasons,
@@ -584,7 +590,7 @@ pre["単勝"]=pre.get("取込単勝","－")
 pre["王冠"]=pre["crown_mark"].fillna("")
 pre["厩舎"]=pre["厩舎タイプ"].fillna("")
 pre["コース"]=pre["コース調教役割"].fillna("")
-precols=[c for c in ["馬番","馬名","王冠","警戒","研究","騎手","調教師","所属","調教","厩舎","コース","前日追い","M血統","展開","単勝"] if c in pre.columns]
+precols=[c for c in ["馬番","馬名","王冠","警戒","研究","騎手","調教師","所属","調教","調教判定指数","調教評価","調教順位","厩舎","コース","前日追い","M血統","展開","単勝"] if c in pre.columns]
 st.dataframe(pre[precols],use_container_width=True,hide_index=True)
 st.caption("M血統：◎=正式採用級のプラス条件（現馬場で強い逆風があれば○へ） / ○=プラス適性 / △=中立・保留 / ×=再現性あるマイナス / －=今回参照条件なし / 未=M未付与")
 
@@ -797,7 +803,7 @@ if is_d:
     metrics=["D勝率","D複勝率","AGI","AGI注目","D脚質"]
 else:
     metrics=["シミュ勝率"]
-main_cols=["馬番","馬名","王冠","警戒",*metrics,"調教","坂路1F","仕上げ指数","厩舎","コース","前日追い","M血統","展開","単勝"]
+main_cols=["馬番","馬名","王冠","警戒",*metrics,"調教","調教判定指数","調教評価","調教順位","坂路1F","仕上げ指数","厩舎","コース","前日追い","M血統","展開","単勝"]
 main_view=main_view.reindex(columns=main_cols,fill_value="－").rename(columns={"厩舎":"厩舎判定","コース":"コース判定"})
 st.dataframe(main_view,use_container_width=True,hide_index=True)
 st.caption("坂路1F🥇＝当週水・木の坂路終い1Fがこのレースで最速。同タイムは全頭表示。")
